@@ -1,0 +1,279 @@
+.githubname: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create project
+        run: |
+          mkdir -p "$(dirname "UsagePulse/app/build.gradle.kts")"
+          cat > UsagePulse/app/build.gradle.kts <<'EOF_FILE'
+          plugins{
+           id("com.android.application")
+           id("org.jetbrains.kotlin.android")
+           id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android{
+           namespace="com.usagepulse"
+           compileSdk=35
+           defaultConfig{applicationId="com.usagepulse";minSdk=26;targetSdk=35;versionCode=1;versionName="1.0"}
+           buildFeatures{compose=true}
+           compileOptions{sourceCompatibility=JavaVersion.VERSION_17;targetCompatibility=JavaVersion.VERSION_17}
+           kotlinOptions{jvmTarget="17"}
+          }
+          dependencies{
+           implementation(platform("androidx.compose:compose-bom:2024.10.01"))
+           implementation("androidx.compose.ui:ui")
+           implementation("androidx.compose.foundation:foundation")
+           implementation("androidx.compose.material3:material3")
+           implementation("androidx.activity:activity-compose:1.9.3")
+           implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/app/src/main/AndroidManifest.xml")"
+          cat > UsagePulse/app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+           <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions"/>
+           <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission"/>
+           <application android:label="UsagePulse" android:theme="@android:style/Theme.Material.NoActionBar">
+            <activity android:name=".MainActivity" android:exported="true">
+             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+            </activity>
+           </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/app/src/main/java/com/usagepulse/MainActivity.kt")"
+          cat > UsagePulse/app/src/main/java/com/usagepulse/MainActivity.kt <<'EOF_FILE'
+          package com.usagepulse
+
+          import android.app.ActivityManager
+          import android.app.AppOpsManager
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.*
+          import android.os.*
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.ImageBitmap
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.graphics.drawable.toBitmap
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.withContext
+          import java.util.Calendar
+
+          val Neon = Color(0xFF00F0FF); val Pink = Color(0xFFFF3D9A); val Bg = Color(0xFF07060F); val Card = Color(0xFF151232)
+          data class AppRow(val pkg: String, val name: String, val ms: Long, val icon: ImageBitmap?)
+          data class Dev(val bat: Int = 0, val temp: Float = 0f, val chg: Boolean = false, val ram: Int = 0, val store: Int = 0)
+          val iconCache = HashMap<String, ImageBitmap?>(); val nameCache = HashMap<String, String>()
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s); enableEdgeToEdge()
+                  setContent { MaterialTheme(colorScheme = darkColorScheme()) { Root() } }
+              }
+          }
+
+          @Suppress("DEPRECATION")
+          fun hasAccess(c: Context): Boolean {
+              val a = c.getSystemService(AppOpsManager::class.java)
+              return a.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName) == AppOpsManager.MODE_ALLOWED
+          }
+
+          fun load(c: Context, from: Long): List<AppRow> {
+              val um = c.getSystemService(UsageStatsManager::class.java); val pm = c.packageManager
+              val now = System.currentTimeMillis(); val ev = um.queryEvents(from, now); val e = UsageEvents.Event()
+              val start = HashMap<String, Long>(); val tot = HashMap<String, Long>()
+              while (ev.hasNextEvent()) {
+                  ev.getNextEvent(e)
+                  when (e.eventType) {
+                      UsageEvents.Event.ACTIVITY_RESUMED -> start[e.packageName] = e.timeStamp
+                      UsageEvents.Event.ACTIVITY_PAUSED -> start.remove(e.packageName)?.let { tot[e.packageName] = (tot[e.packageName] ?: 0L) + e.timeStamp - it }
+                  }
+              }
+              start.forEach { (p, s) -> tot[p] = (tot[p] ?: 0L) + now - s }
+              return tot.mapNotNull { (p, t) ->
+                  if (t <= 0 || pm.getLaunchIntentForPackage(p) == null) return@mapNotNull null
+                  val n = nameCache.getOrPut(p) { try { pm.getApplicationLabel(pm.getApplicationInfo(p, 0)).toString() } catch (x: Exception) { p } }
+                  val i = iconCache.getOrPut(p) { try { pm.getApplicationIcon(p).toBitmap(96, 96).asImageBitmap() } catch (x: Exception) { null } }
+                  AppRow(p, n, t, i)
+              }.sortedByDescending { it.ms }
+          }
+
+          fun dev(c: Context): Dev {
+              val b = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+              val lv = b?.getIntExtra("level", 0) ?: 0; val sc = b?.getIntExtra("scale", 100) ?: 100
+              val st = b?.getIntExtra("status", 0) ?: 0
+              val mi = ActivityManager.MemoryInfo(); c.getSystemService(ActivityManager::class.java).getMemoryInfo(mi)
+              val sf = StatFs(Environment.getDataDirectory().path)
+              return Dev(lv * 100 / sc, (b?.getIntExtra("temperature", 0) ?: 0) / 10f, st == 2 || st == 5,
+                  (100 - mi.availMem * 100 / mi.totalMem).toInt(), (100 - sf.availableBytes * 100 / sf.totalBytes).toInt())
+          }
+
+          fun fromT(r: Int): Long {
+              val now = System.currentTimeMillis()
+              return when (r) {
+                  0 -> now - 3600_000L
+                  1 -> Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+                  else -> now - 7 * 86400_000L
+              }
+          }
+
+          fun fmt(ms: Long, u: Int) = when (u) {
+              0 -> "%.3f h".format(ms / 3.6e6); 1 -> "%.2f min".format(ms / 6e4); 2 -> "%.1f s".format(ms / 1e3); else -> "%,d ms".format(ms)
+          }
+          fun hms(ms: Long) = "${ms / 3600000}h ${ms / 60000 % 60}m ${ms / 1000 % 60}s"
+
+          @Composable
+          fun Root() {
+              val c = LocalContext.current
+              var ok by remember { mutableStateOf(hasAccess(c)) }
+              var range by remember { mutableStateOf(1) }; var unit by remember { mutableStateOf(2) }
+              var rows by remember { mutableStateOf(listOf<AppRow>()) }; var d by remember { mutableStateOf(Dev()) }
+              LaunchedEffect(range, unit) {
+                  while (true) {
+                      ok = hasAccess(c)
+                      if (ok) rows = withContext(Dispatchers.IO) { load(c, fromT(range)) }
+                      d = dev(c); delay(if (unit == 3) 250L else 1000L)
+                  }
+              }
+              Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1E0B45), Bg))).systemBarsPadding().padding(14.dp)) {
+                  if (!ok) {
+                      Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                          Text("UsagePulse", color = Neon, fontSize = 32.sp, fontWeight = FontWeight.Black)
+                          Text("\nTo see which apps you really use, allow Usage access for UsagePulse, then come back.", color = Color.White, fontSize = 16.sp)
+                          Spacer(Modifier.height(16.dp))
+                          Button(onClick = { c.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
+                              colors = ButtonDefaults.buttonColors(containerColor = Neon, contentColor = Bg)) { Text("Open Usage access settings") }
+                      }
+                  } else Column {
+                      Text("USAGEPULSE", color = Neon, fontSize = 20.sp, fontWeight = FontWeight.Black, letterSpacing = 4.sp)
+                      Spacer(Modifier.height(8.dp))
+                      Chips(listOf("Hour", "Today", "Week"), range) { range = it }
+                      Spacer(Modifier.height(6.dp))
+                      Chips(listOf("Hours", "Min", "Sec", "Ms"), unit) { unit = it }
+                      Spacer(Modifier.height(10.dp))
+                      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          Stat("BATTERY", "${d.bat}%" + if (d.chg) " ⚡" else "", Modifier.weight(1f))
+                          Stat("HEAT", "%.1f°C".format(d.temp), Modifier.weight(1f))
+                          Stat("RAM", "${d.ram}%", Modifier.weight(1f))
+                          Stat("STORAGE", "${d.store}%", Modifier.weight(1f))
+                      }
+                      Spacer(Modifier.height(10.dp))
+                      val top = rows.firstOrNull()
+                      Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Brush.linearGradient(listOf(Color(0xFF7C3AED), Pink))).padding(16.dp)) {
+                          Column {
+                              Text("MOST USED", color = Color.White.copy(.8f), fontSize = 12.sp, letterSpacing = 2.sp)
+                              Row(verticalAlignment = Alignment.CenterVertically) {
+                                  top?.icon?.let { Image(it, null, Modifier.size(40.dp).clip(RoundedCornerShape(10.dp))); Spacer(Modifier.width(10.dp)) }
+                                  Text(top?.name ?: "Nothing yet", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                              }
+                              Text(fmt(top?.ms ?: 0, unit), color = Color.White, fontSize = 30.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                              Text(hms(top?.ms ?: 0), color = Color.White.copy(.8f), fontSize = 13.sp)
+                          }
+                      }
+                      Spacer(Modifier.height(10.dp))
+                      val mx = (rows.firstOrNull()?.ms ?: 1L).toFloat()
+                      LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          items(rows, key = { it.pkg }) { r ->
+                              Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Card).padding(10.dp)) {
+                                  Row(verticalAlignment = Alignment.CenterVertically) {
+                                      r.icon?.let { Image(it, null, Modifier.size(32.dp).clip(RoundedCornerShape(8.dp))) }
+                                      Spacer(Modifier.width(10.dp))
+                                      Text(r.name, color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                      Text(fmt(r.ms, unit), color = Neon, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                                  }
+                                  Spacer(Modifier.height(6.dp))
+                                  Box(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(Color(0xFF262050))) {
+                                      Box(Modifier.fillMaxWidth(r.ms / mx).fillMaxHeight().background(Brush.horizontalGradient(listOf(Neon, Pink))))
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Chips(items: List<String>, sel: Int, on: (Int) -> Unit) {
+              Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  items.forEachIndexed { i, s ->
+                      Box(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(if (i == sel) Neon else Card).clickable { on(i) }.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                          Text(s, color = if (i == sel) Bg else Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Stat(l: String, v: String, m: Modifier) {
+              Column(m.clip(RoundedCornerShape(12.dp)).background(Card).padding(8.dp)) {
+                  Text(l, color = Color(0xFF8C86B8), fontSize = 9.sp, letterSpacing = 1.sp)
+                  Text(v, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1)
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/build.gradle.kts")"
+          cat > UsagePulse/build.gradle.kts <<'EOF_FILE'
+          plugins{
+           id("com.android.application") version "8.7.3" apply false
+           id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+           id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/gradle.properties")"
+          cat > UsagePulse/gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/gradle/wrapper/gradle-wrapper.properties")"
+          cat > UsagePulse/gradle/wrapper/gradle-wrapper.properties <<'EOF_FILE'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.9-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF_FILE
+          mkdir -p "$(dirname "UsagePulse/settings.gradle.kts")"
+          cat > UsagePulse/settings.gradle.kts <<'EOF_FILE'
+          pluginManagement{repositories{google();mavenCentral();gradlePluginPortal()}}
+          dependencyResolutionManagement{repositories{google();mavenCentral()}}
+          rootProject.name="UsagePulse"
+          include(":app")
+          EOF_FILE
+      - name: Build
+        run: cd UsagePulse && gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UsagePulse-apk
+          path: UsagePulse/app/build/outputs/apk/debug/app-debug.apk
